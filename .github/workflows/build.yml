@@ -1,6 +1,5 @@
 # Build Agentic OCR GPT for macOS (Intel + Apple Silicon), Windows, and Linux.
-# - On push/PR to main: build and upload artifacts (download from Actions run).
-# - On push of tag v*: build and create a GitHub Release with installers.
+# Scheduled daily: skips when no app-relevant changes since last release tag.
 
 name: Build (all platforms)
 
@@ -12,8 +11,89 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-main
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_build: ${{ steps.changes.outputs.has_new }}
+      tag: ${{ steps.autobump.outputs.tag }}
+      version: ${{ steps.autobump.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Check for new app-relevant commits
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_TAG=$(git tag --list 'v*' --sort=-version:refname | head -1 || true)
+          if [ -n "$LATEST_TAG" ]; then
+            TAG_SHA=$(git rev-list -n 1 "$LATEST_TAG")
+            HEAD_SHA=$(git rev-parse HEAD)
+            if [ "$TAG_SHA" = "$HEAD_SHA" ]; then
+              echo "has_new=false" >> "$GITHUB_OUTPUT"
+              echo "No new commits since $LATEST_TAG. Skipping."
+              exit 0
+            fi
+            APP_CHANGES=$(git diff --name-only "${LATEST_TAG}..HEAD" -- \
+              'src' 'src-tauri' 'package.json' 'package-lock.json' 'index.html' 'vite.config.*' 'tsconfig*.json' 2>/dev/null || true)
+            if [ -z "$APP_CHANGES" ]; then
+              echo "has_new=false" >> "$GITHUB_OUTPUT"
+              echo "No app-relevant changes since $LATEST_TAG. Skipping."
+              exit 0
+            fi
+          fi
+          echo "has_new=true" >> "$GITHUB_OUTPUT"
+          echo "New app-relevant commits detected (or no release tag found)."
+
+      - name: Auto-bump version and create tag if needed
+        if: steps.changes.outputs.has_new == 'true'
+        id: autobump
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          if git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            IFS='.' read -r MA MI PA <<< "$VERSION"
+            if [ -z "${PA:-}" ]; then PA=0; fi
+            NEW_PATCH=$((PA + 1))
+            NEW_VERSION="${MA}.${MI}.${NEW_PATCH}"
+            node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json')); p.version='${NEW_VERSION}'; fs.writeFileSync('package.json', JSON.stringify(p,null,2)+'\n');"
+            if [ -f package-lock.json ]; then
+              node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package-lock.json')); p.version='${NEW_VERSION}'; if(p.packages&&p.packages['']) p.packages[''].version='${NEW_VERSION}'; fs.writeFileSync('package-lock.json', JSON.stringify(p,null,2)+'\n');"
+            fi
+            sed -i "s/^version = \"${VERSION}\"/version = \"${NEW_VERSION}\"/" src-tauri/Cargo.toml
+            node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json')); p.version='${NEW_VERSION}'; fs.writeFileSync('src-tauri/tauri.conf.json', JSON.stringify(p,null,2)+'\n');"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/tauri.conf.json
+            git commit -m "chore(release): bump version to ${NEW_VERSION}"
+            git push origin HEAD:main
+            TAG="v${NEW_VERSION}"
+            VERSION="$NEW_VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # create tag if missing
+          if ! git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true' || startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     strategy:
@@ -34,6 +114,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -60,26 +143,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build (Tauri) — push/PR (artifacts only)
-        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
-        run: npm run tauri build -- ${{ matrix.args }}
-
-      - name: Build and release (Tauri) — tag v*
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Build and release (Tauri)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: v__VERSION__
-          releaseName: "Agentic OCR GPT v__VERSION__"
-          releaseBody: "See the assets to download installers for your platform."
+          tagName: ${{ needs.prepare.outputs.tag || github.ref_name }}
+          releaseName: "Agentic OCR GPT ${{ needs.prepare.outputs.tag || github.ref_name }}"
+          releaseBody: "Automated release from scheduled CI."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
-
-      - name: Upload artifacts (push/PR)
-        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v4
-        with:
-          name: bundle-${{ matrix.platform }}-${{ matrix.args || 'default' }}
-          path: src-tauri/target/**/release/bundle
